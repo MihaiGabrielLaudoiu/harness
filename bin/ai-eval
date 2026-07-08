@@ -1,0 +1,147 @@
+#!/bin/bash
+# ai-eval — regression checks for your AI agents' worldview.
+# Prints only failures; exit 0 = healthy.
+# Usage: ai-eval [--server] [--transcripts] [--baseline]
+set -uo pipefail
+
+# ── Configuration (edit these) ───────────────────────────────────────
+EVALS=~/.agents/evals                              # where intents.txt and baseline.env live
+MEMDIR=~/.claude/projects/*/memory                 # agent memory dir (indexed by MEMORY.md)
+SHARED_MEM=~/.agents/memories                      # cross-agent shared memory dir
+SKILLS_SRC=~/.agents/skills                        # single source of truth for skills
+SKILL_DIRS=(~/.claude/skills)                      # per-agent skill symlink dirs
+INSTRUCTION_FILES=(~/.claude/CLAUDE.md ~/CLAUDE.md)
+SERVER=${AI_EVAL_SERVER:-user@your-server}         # ssh target for @server intents
+TRANSCRIPTS=~/.claude/projects                     # session transcripts (*.jsonl)
+# Patterns that mean "the user corrected the agent" — adapt to your language
+CORRECTION_RE='"(no,? (not that|stop)|don.t do|again\?|i (already )?told you)'
+
+BASELINE=$EVALS/baseline.env
+FAILS=0
+WARNS=0
+
+fail() { echo "✗ FAIL  $*"; ((FAILS++)); }
+warn() { echo "⚠ WARN  $*"; ((WARNS++)); }
+
+DO_SERVER=0 DO_TRANSCRIPTS=0 DO_BASELINE=0
+for a in "$@"; do
+  case $a in
+    --server) DO_SERVER=1 ;;
+    --transcripts) DO_TRANSCRIPTS=1 ;;
+    --baseline) DO_BASELINE=1 ;;
+  esac
+done
+
+# ── Baselines ────────────────────────────────────────────────────────
+count_mandates() { grep -rioE '\b(MUST|ALWAYS|NEVER|STOP)\b' "$SKILLS_SRC/" 2>/dev/null | wc -l; }
+count_instructions() { cat "${INSTRUCTION_FILES[@]}" 2>/dev/null | wc -l; }
+count_skills() { find "$SKILLS_SRC/" -maxdepth 1 -mindepth 1 \( -type d -o -type l \) 2>/dev/null | wc -l; }
+
+if ((DO_BASELINE)); then
+  cat > "$BASELINE" <<EOF
+BASE_MANDATES=$(count_mandates)
+BASE_INSTRUCTION_LINES=$(count_instructions)
+BASE_SKILLS=$(count_skills)
+BASE_DATE=$(date +%F)
+EOF
+  echo "Baseline recorded at $BASELINE"
+  cat "$BASELINE"
+  exit 0
+fi
+
+[[ -f $BASELINE ]] && source "$BASELINE"
+
+# ── A. World model (memory ↔ reality) ───────────────────────────────
+# Orphaned tmp files from failed atomic writes (real bug we hit)
+for d in $MEMDIR "$SHARED_MEM"; do
+  found=$(find "$d" -maxdepth 1 -name "*.tmp.*" 2>/dev/null)
+  [[ -n $found ]] && fail "orphaned tmp (failed atomic write): $found"
+done
+
+# MEMORY.md index ↔ files (bidirectional)
+for md in $MEMDIR/MEMORY.md; do
+  [[ -f $md ]] || continue
+  mdir=$(dirname "$md")
+  while read -r f; do
+    [[ -f $mdir/$f ]] || fail "MEMORY.md points to missing file: $f"
+  done < <(grep -oE '\]\([a-zA-Z0-9_.-]+\.md\)' "$md" | tr -d '()]')
+  for f in "$mdir"/*.md; do
+    b=$(basename "$f")
+    [[ $b == MEMORY.md ]] && continue
+    grep -q "$b" "$md" || warn "memory not indexed in MEMORY.md: $b"
+  done
+done
+
+# Absolute paths cited in memories must exist
+while read -r p; do
+  ep=${p/#\~/$HOME}
+  [[ -e $ep ]] || warn "path cited in memory does not exist: $p"
+done < <(grep -rhoE "(~|$HOME)/[a-zA-Z0-9._/-]+" $MEMDIR/*.md "$SHARED_MEM"/*.md 2>/dev/null \
+         | sed 's/[.,;:)]*$//' | grep -vE '\*|\{|\(' | sort -u)
+
+# Old memories that claim live state
+for md in $MEMDIR; do
+  while read -r f; do
+    age=$(( ($(date +%s) - $(stat -c %Y "$f")) / 86400 ))
+    if ((age > 45)) && grep -qiE 'current state|pending|running|active' "$f"; then
+      warn "${age}d-old memory claims live state — re-verify: $(basename "$f")"
+    fi
+  done < <(find "$md" -name "*.md" ! -name MEMORY.md 2>/dev/null)
+done
+
+# ── B. Decisions-as-assertions (intents.txt) ────────────────────────
+if [[ -f $EVALS/intents.txt ]]; then
+  while IFS= read -r line; do
+    [[ $line =~ ^#|^[[:space:]]*$ ]] && continue
+    desc=${line%% :: *}
+    cmd=${line#* :: }
+    if [[ $desc == @server* ]]; then
+      ((DO_SERVER)) || continue
+      desc=${desc#@server }
+      ssh -o ConnectTimeout=5 "$SERVER" "$cmd" </dev/null &>/dev/null || fail "intent(server): $desc"
+    else
+      bash -c "$cmd" &>/dev/null || fail "intent: $desc"
+    fi
+  done < "$EVALS/intents.txt"
+fi
+
+# ── C. Scaffolding health ───────────────────────────────────────────
+# Broken skill symlinks
+for d in "${SKILL_DIRS[@]}"; do
+  broken=$(find "$d" -maxdepth 1 -xtype l 2>/dev/null)
+  [[ -n $broken ]] && fail "broken symlinks in $d: $(echo "$broken" | xargs -n1 basename | tr '\n' ' ')"
+done
+
+# Drift between skills source-of-truth and symlinks
+src=$(find "$SKILLS_SRC/" -maxdepth 1 -mindepth 1 \( -type d -o -type l \) -printf '%f\n' 2>/dev/null | sort)
+for d in "${SKILL_DIRS[@]}"; do
+  linked=$(find "$d" -maxdepth 1 -mindepth 1 -type l -printf '%f\n' 2>/dev/null | sort)
+  [[ "$src" == "$linked" ]] || warn "skills drift in $d (re-sync your symlinks)"
+done
+
+# Scaffolding creep vs baseline (Bitter Lesson: alert when scaffolding GROWS)
+if [[ -n ${BASE_MANDATES:-} ]]; then
+  m=$(count_mandates)
+  ((m > BASE_MANDATES)) && warn "mandate language in skills: $m (baseline $BASE_MANDATES) — methodology creeping in"
+  l=$(count_instructions)
+  ((l > BASE_INSTRUCTION_LINES + BASE_INSTRUCTION_LINES / 5)) && warn "instructions +20% vs baseline ($l vs $BASE_INSTRUCTION_LINES lines) — instruction bloat"
+else
+  warn "no baseline — run: ai-eval --baseline"
+fi
+
+# ── D. User-correction rate in transcripts (directional, noisy) ─────
+if ((DO_TRANSCRIPTS)); then
+  n=$(find "$TRANSCRIPTS" -name "*.jsonl" -mtime -14 2>/dev/null \
+      | xargs grep -hoE "$CORRECTION_RE" 2>/dev/null | wc -l)
+  echo "ℹ user corrections in transcripts (14d): $n — compare the trend, not the absolute"
+fi
+
+# ── Result ──────────────────────────────────────────────────────────
+if ((FAILS == 0 && WARNS == 0)); then
+  echo "✓ harness healthy"
+elif ((FAILS == 0)); then
+  echo "— $WARNS warnings, 0 failures"
+else
+  echo "— $FAILS failures, $WARNS warnings"
+fi
+exit $((FAILS > 0))

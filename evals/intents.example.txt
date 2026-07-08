@@ -1,0 +1,27 @@
+# Decisions-as-assertions. Format: description :: command (exit 0 = OK)
+# @server prefix = runs over ssh to $AI_EVAL_SERVER (only with ai-eval --server)
+# When you make a decision with observable state, add a line. Delete lines that no longer apply.
+# This file IS your current policy — treat it like code.
+
+# --- Latency / networking (decided: WARP yes, zerotier no) ---
+zerotier must be off (latency) :: ! systemctl is-active --quiet zerotier-one
+warp-svc active :: systemctl is-active --quiet warp-svc
+nic tuning service active :: systemctl is-active --quiet nic-gaming-tune.service
+
+# --- Local agent services ---
+voice assistant running :: systemctl --user is-active --quiet voice-assistant
+agent tunnel running :: systemctl --user is-active --quiet agent-tunnel
+
+# --- Preferences as checks (executable feedback memory) ---
+no AI co-author trailers in recent commits :: ! (for d in ~/projects/*/; do [ -d "$d/.git" ] && git -C "$d" log --since="30 days ago" --format=%B 2>/dev/null; done | grep -q "Co-Authored-By")
+
+# --- Server (checked over ssh with --server) ---
+@server main agent container running :: docker ps --format '{{.Names}}' | grep -qx my-agent
+@server backup service running :: docker ps --format '{{.Names}}' | grep -qx duplicati
+@server token-refresh cron present :: crontab -l | grep -q refresh-token
+
+# --- Trust boundary ---
+deny list present in agent settings :: grep -q '"deny"' ~/.claude/settings.local.json
+sshd hardening drop-in present :: test -f /etc/ssh/sshd_config.d/30-hardening.conf
+scoped sudoers for agents works :: sudo -n journalctl -n1 --quiet
+no API key fragments in memories :: ! grep -rq "$MY_KEY_FRAGMENT" ~/.claude/projects/*/memory/
