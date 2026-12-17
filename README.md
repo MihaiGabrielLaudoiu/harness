@@ -1,6 +1,8 @@
+[English](README.md) | [Español](README.es.md)
+
 # ai-eval -- Regression tests for your AI agents' worldview.
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL-3.0-lightblue.svg)](LICENSE)
 [![GitHub Actions](https://github.com/MihaiGabrielLaudoiu/harness/actions/workflows/ci.yml/badge.svg)](https://github.com/MihaiGabrielLaudoiu/harness/actions/workflows/ci.yml)
 
 ---
@@ -124,4 +126,4 @@ graph TD
 
 ## License
 
-MIT © MihaiGabrielLaudoiu
+AGPL-3.0 © MihaiGabrielLaudoiu
