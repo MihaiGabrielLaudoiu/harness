@@ -100,7 +100,7 @@ make lint
 make demo
 ```
 
-![ai-eval demo](docs/demo.png)
+![ai-eval demo](docs/screenshots/demo.png)
 
 ## Architecture
 

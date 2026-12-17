@@ -100,7 +100,7 @@ make lint
 make demo
 ```
 
-![ai-eval demo](docs/demo.png)
+![ai-eval demo](docs/screenshots/demo.png)
 
 ## Arquitectura
 
@@ -115,15 +115,15 @@ graph TD
     style C fill:#cfb,stroke:#333,stroke-width:2px
     style D fill:#9fb,stroke:#333,stroke-width:2px
     style E fill:#bf9,stroke:#333,stroke-width:2px
-    F[ Gancho de Boot] -->|systemd delayed| G[ai-eval]
+    F[ Hook de arranque] -->|systemd delayed| G[ai-eval]
     H[Servidor SSH] -->|intents @server| G
 ```
 
 ## Capas
 
-1. **Modelo Mundo vs Realidad** (Capa A): Comprueba INDEXación MEMORY.md, ficheros tmp huérfanos, rutas absolutas, memorias obsoletas
-2. **Intenciones** (Capa B): Valida pass/fail/@server commands en `intents.txt`
-3. **Salfabet Health** (Capa C): Comprueba symlinks rotos, drift de skills vs baseline, crecimiento de mandates
+1. **Modelo Mundo vs Realidad** (Capa A): Comprueba el índice MEMORY.md, ficheros tmp huérfanos, rutas absolutas, memorias obsoletas
+2. **Intenciones** (Capa B): Valida comandos pass/fail/@server en `intents.txt`
+3. **Salud del andamiaje** (Capa C): Comprueba symlinks rotos, drift de skills vs baseline, crecimiento de mandates
 4. **Transcripts** (Capa D): Cuenta correcciones de usuario en transcripts de sesión recientes
 
 ## Licencia
