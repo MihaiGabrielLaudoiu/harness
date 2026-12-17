@@ -1,0 +1,511 @@
+#!/usr/bin/env bash
+# ai-eval -- regression checks for your AI agents' worldview.
+# Prints only failures by default; exit 0 = healthy.
+# Usage: ai-eval [--help|-h] [--version] [--json] [--summary] [--verbose] [--server] [--transcripts] [--baseline] [--config <path>]
+set -uo pipefail
+
+# ---------------------------------------------------------------------------
+# -- Version ----------------------------------------------------------------
+# ---------------------------------------------------------------------------
+VERSION="1.0.0"
+
+# ---------------------------------------------------------------------------
+# -- Default Configuration --------------------------------------------------
+# ---------------------------------------------------------------------------
+# All configuration can be overridden via AI_EVAL_* environment variables.
+# A config file (~/.config/ai-eval/config.env or --config <path>) can also
+# provide values. Later sources (env vars, --config) override earlier defaults.
+
+EVALS="${AI_EVAL_EVALS:-$HOME/.agents/evals}"
+MEMDIR="${AI_EVAL_MEMDIR:-$HOME/.claude/projects/*/memory}"
+SHARED_MEM="${AI_EVAL_SHARED_MEM:-$HOME/.agents/memories}"
+SKILLS_SRC="${AI_EVAL_SKILLS_SRC:-$HOME/.agents/skills}"
+SKILL_DIRS=("${AI_EVAL_SKILL_DIRS:-$HOME/.claude/skills}")
+INSTRUCTION_FILES=("${AI_EVAL_INSTRUCTION_FILES:-$HOME/.claude/CLAUDE.md $HOME/CLAUDE.md}")
+SERVER="${AI_EVAL_SERVER:-user@your-server}"
+TRANSCRIPTS="${AI_EVAL_TRANSCRIPTS:-$HOME/.claude/projects}"
+CORRECTION_RE='(no,? (not that|stop)|don\.?t do|again\?|i (already )?told you)'
+
+# Config file path: --config overrides AI_EVAL_CONFIG default
+CONFIG_FILE="${AI_EVAL_CONFIG:-$HOME/.config/ai-eval/config.env}"
+
+# ---------------------------------------------------------------------------
+# -- Runtime flags ---------------------------------------------------------
+# ---------------------------------------------------------------------------
+DO_SERVER=0
+DO_TRANSCRIPTS=0
+DO_BASELINE=0
+OUTPUT_JSON=0
+SUMMARY_MODE=0
+VERBOSE_MODE=0
+
+# ---------------------------------------------------------------------------
+# -- Counters ---------------------------------------------------------------
+# ---------------------------------------------------------------------------
+FAILS=0
+WARNS=0
+CHECKS=0
+
+# ---------------------------------------------------------------------------
+# -- Results storage for JSON output ----------------------------------------
+# ---------------------------------------------------------------------------
+FAIL_LIST=()
+WARN_LIST=()
+# CHECK_LIST stores entries as: status|message (pipe-delimited for JSON safety)
+CHECK_LIST=()
+
+# ---------------------------------------------------------------------------
+# -- Helper functions -------------------------------------------------------
+# ---------------------------------------------------------------------------
+usage() {
+  cat <<'EOF'
+ai-eval -- regression checks for your AI agents' worldview.
+
+Usage: ai-eval [OPTIONS]
+
+Options:
+  -h, --help           Show this help and exit
+  -v, --version        Show version and exit
+  --json               Output structured JSON (summary, fails, warns, checks)
+  --summary            Print one-line summary even on success (default: silent on exit 0)
+  --verbose            Print all checks as they run (implies --summary)
+  --server             Run @server intents via SSH
+  --transcripts        Check user-correction rate in recent transcripts
+  --baseline           Record current scaffolding baseline and exit
+  --config <path>      Load configuration from file (default: ~/.config/ai-eval/config.env)
+
+Environment variables (all prefixed with AI_EVAL_):
+  AI_EVAL_EVALS            Directory for intents.txt and baseline.env
+  AI_EVAL_MEMDIR           Agent memory directories (glob)
+  AI_EVAL_SHARED_MEM       Cross-agent shared memory directory
+  AI_EVAL_SKILLS_SRC       Skills source-of-truth directory
+  AI_EVAL_SKILL_DIRS       Space-separated list of per-agent skill symlink dirs
+  AI_EVAL_INSTRUCTION_FILES Space-separated list of instruction files
+  AI_EVAL_SERVER           SSH target for @server intents
+  AI_EVAL_TRANSCRIPTS      Session transcripts directory
+  AI_EVAL_CORRECTION_RGX   Regex for user-correction patterns
+
+Config file format (KEY=VALUE, one per line, # comments allowed):
+  AI_EVAL_EVALS=~/.agents/evals
+  AI_EVAL_MEMDIR=~/.claude/projects/*/memory
+  ...
+
+Exit codes:
+  0  Healthy (no failures)
+  1  One or more failures
+EOF
+}
+
+version() {
+  echo "ai-eval $VERSION"
+}
+
+load_config() {
+  local config_path="$1"
+  [[ -f "$config_path" ]] || return 0
+  while IFS= read -r line; do
+    # Strip comments and trailing whitespace
+    line="${line%%#*}"
+    line="$(echo "$line" | xargs)"
+    [[ -z "$line" ]] && continue
+    # Parse KEY=VALUE
+    if [[ "$line" =~ ^([A-Z_][A-Z0-9_]*)=(.*)$ ]]; then
+      local var_name="${BASH_REMATCH[1]}"
+      local var_value="${BASH_REMATCH[2]}"
+      # Only set if not already set at a higher priority
+      export "$var_name"="$var_value"
+    fi
+  done < "$config_path"
+}
+
+record_check() {
+  local status="$1"
+  local msg="$2"
+  ((CHECKS++)) || true
+  # Store as pipe-delimited to avoid JSON escaping issues with quotes in messages
+  CHECK_LIST+=("${status}|${msg}")
+}
+
+fail() {
+  local msg="$1"
+  ((FAILS++)) || true
+  FAIL_LIST+=("$msg")
+  record_check "fail" "$msg"
+  ((VERBOSE_MODE)) && echo "FAIL: $msg"
+}
+
+warn() {
+  local msg="$1"
+  ((WARNS++)) || true
+  WARN_LIST+=("$msg")
+  record_check "warn" "$msg"
+  ((VERBOSE_MODE)) && echo "WARN: $msg"
+}
+
+pass() {
+  local msg="$1"
+  record_check "pass" "$msg"
+  ((VERBOSE_MODE)) && echo "PASS: $msg"
+}
+
+output_json() {
+  local exit_code=$1
+  local summary
+  if ((FAILS == 0 && WARNS == 0)); then
+    summary="healthy"
+  elif ((FAILS == 0)); then
+    summary="${WARNS} warning(s), 0 failures"
+  else
+    summary="${FAILS} failure(s), ${WARNS} warning(s)"
+  fi
+
+  printf '{\n'
+  printf '  "version": "%s",\n' "$VERSION"
+  printf '  "exit_code": %d,\n' "$exit_code"
+  printf '  "summary": "%s",\n' "$summary"
+  printf '  "counts": {"fails": %d, "warns": %d, "checks": %d},\n' "$FAILS" "$WARNS" "$CHECKS"
+  printf '  "fails": ['
+  local first=1
+  for f in "${FAIL_LIST[@]}"; do
+    ((first)) && first=0 || printf ', '
+    printf '"%s"' "$f"
+  done
+  printf '],\n'
+  printf '  "warns": ['
+  first=1
+  for w in "${WARN_LIST[@]}"; do
+    ((first)) && first=0 || printf ', '
+    printf '"%s"' "$w"
+  done
+  printf '],\n'
+  printf '  "checks": ['
+  first=1
+  for c in "${CHECK_LIST[@]}"; do
+    ((first)) && first=0 || printf ', '
+    # Parse pipe-delimited status|message
+    status="${c%%|}"
+    msg="${c#*|}"
+    # Escape double quotes and backslashes for JSON
+    msg="$(printf '%s' "$msg" | sed 's/\\/\\\\/g; s/"/\\"/g')"
+    printf '"%s"' "$msg"
+  done
+  printf ']\n'
+  printf '}\n'
+}
+
+# ---------------------------------------------------------------------------
+# -- Argument parsing -------------------------------------------------------
+# ---------------------------------------------------------------------------
+while (( $# > 0 )); do
+  case "$1" in
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    -v|--version)
+      version
+      exit 0
+      ;;
+    --json)
+      OUTPUT_JSON=1
+      ;;
+    --summary)
+      SUMMARY_MODE=1
+      ;;
+    --verbose)
+      VERBOSE_MODE=1
+      SUMMARY_MODE=1
+      ;;
+    --server)
+      DO_SERVER=1
+      ;;
+    --transcripts)
+      DO_TRANSCRIPTS=1
+      ;;
+    --baseline)
+      DO_BASELINE=1
+      ;;
+    --config)
+      shift
+      CONFIG_FILE="$1"
+      ;;
+    *)
+      echo "Unknown option: $1" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+  shift
+done
+
+# ---------------------------------------------------------------------------
+# -- Load config file (after parsing --config) ------------------------------
+# ---------------------------------------------------------------------------
+load_config "$CONFIG_FILE"
+
+# ---------------------------------------------------------------------------
+# -- Re-apply env vars (highest priority) ---------------------------------
+# ---------------------------------------------------------------------------
+# After loading the config file, re-apply environment variables so they take
+# precedence over config-file values. This allows users to override everything
+# via AI_EVAL_* env vars without editing the script or config file.
+
+EVALS="${AI_EVAL_EVALS:-$EVALS}"
+MEMDIR="${AI_EVAL_MEMDIR:-$MEMDIR}"
+SHARED_MEM="${AI_EVAL_SHARED_MEM:-$SHARED_MEM}"
+SKILLS_SRC="${AI_EVAL_SKILLS_SRC:-$SKILLS_SRC}"
+IFS=' ' read -r -a SKILL_DIRS <<< "${AI_EVAL_SKILL_DIRS:-${SKILL_DIRS[*]}}"
+IFS=' ' read -r -a INSTRUCTION_FILES <<< "${AI_EVAL_INSTRUCTION_FILES:-${INSTRUCTION_FILES[*]}}"
+SERVER="${AI_EVAL_SERVER:-$SERVER}"
+TRANSCRIPTS="${AI_EVAL_TRANSCRIPTS:-$TRANSCRIPTS}"
+# Allow CORRECTION_RE override via env var
+if [[ -n "${AI_EVAL_CORRECTION_RGX:-}" ]]; then
+  CORRECTION_RE="${AI_EVAL_CORRECTION_RGX}"
+fi
+# Strip surrounding quotes from CORRECTION_RE if present
+CORRECTION_RE="${CORRECTION_RE#\"}"
+CORRECTION_RE="${CORRECTION_RE%\"}"
+
+BASELINE="$EVALS/baseline.env"
+
+# ---------------------------------------------------------------------------
+# -- Baselines --------------------------------------------------------------
+# ---------------------------------------------------------------------------
+count_mandates() {
+  grep -rioE '\b(MUST|ALWAYS|NEVER|STOP)\b' "$SKILLS_SRC/" 2>/dev/null | wc -l
+}
+
+count_instructions() {
+  local total=0
+  for f in "${INSTRUCTION_FILES[@]}"; do
+    [[ -f "$f" ]] && total=$((total + $(wc -l < "$f")))
+  done
+  echo "$total"
+}
+
+count_skills() {
+  local count=0
+  while IFS= read -r -d '' dir; do
+    ((count++)) || true
+  done < <(find "$SKILLS_SRC/" -maxdepth 1 -mindepth 1 \( -type d -o -type l \) -print0 2>/dev/null)
+  echo "$count"
+}
+
+if [[ "$DO_BASELINE" == 1 ]]; then
+  mkdir -p "$EVALS"
+  cat > "$BASELINE" <<EOF
+BASE_MANDATES=$(count_mandates)
+BASE_INSTRUCTION_LINES=$(count_instructions)
+BASE_SKILLS=$(count_skills)
+BASE_DATE=$(date +%F)
+EOF
+  echo "Baseline recorded at $BASELINE"
+  cat "$BASELINE"
+  exit 0
+fi
+
+[[ -f "$BASELINE" ]] && source "$BASELINE"
+# Backward compatibility with old baseline format
+if [[ -n "${BASE_CLAUDEMD_LINES:-}" ]] && [[ -z "${BASE_INSTRUCTION_LINES:-}" ]]; then
+  BASE_INSTRUCTION_LINES="$BASE_CLAUDEMD_LINES"
+fi
+
+# ---------------------------------------------------------------------------
+# -- A. World model (memory <-> reality) -----------------------------------
+# ---------------------------------------------------------------------------
+# Orphaned tmp files from failed atomic writes
+for d in "$MEMDIR" "$SHARED_MEM"; do
+  found_count=$(find "$d" -maxdepth 1 -name "*.tmp.*" -print 2>/dev/null | wc -l)
+  if ((found_count > 0)); then
+    # List the files for the failure message
+    while IFS= read -r found; do
+      [[ -n "$found" ]] && fail "orphaned tmp (failed atomic write): $found"
+    done < <(find "$d" -maxdepth 1 -name "*.tmp.*" -print 2>/dev/null)
+  else
+    pass "no orphaned tmp files in $d"
+  fi
+done
+
+# MEMORY.md index <-> files (bidirectional)
+for md in $(find "$MEMDIR" -name "MEMORY.md" 2>/dev/null); do
+  mdir="$(dirname "$md")"
+  # Read referenced files from MEMORY.md
+  while read -r f; do
+    [[ -n "$f" ]] || continue
+    # Strip leading ./ or similar, remove leading/trailing ()
+    f_clean="$(echo "$f" | sed 's/^[^a-zA-Z0-9]*//; s/[^a-zA-Z0-9]*$//')"
+    [[ -f "$mdir/$f_clean" ]] || fail "MEMORY.md points to missing file: $f_clean"
+  done < <(grep -oE '\]\([a-zA-Z0-9_.-]+\.md\)' "$md" | sed 's/^[^a-zA-Z0-9]*//; s/[^a-zA-Z0-9]*$//' | tr -d '()]')
+  # Check that all .md files in the directory are indexed
+  for f in "$mdir"/*.md; do
+    [[ -f "$f" ]] || continue
+    b="$(basename "$f")"
+    [[ "$b" == "MEMORY.md" ]] && continue
+    grep -q "$b" "$md" || warn "memory not indexed in MEMORY.md: $b"
+  done
+done
+
+# Absolute paths cited in memories must exist
+while read -r p; do
+  # Expand ~ and $HOME
+  ep="${p/#\~/$HOME}"
+  ep="${ep/#\~/$HOME}"
+  [[ -e "$ep" ]] || warn "path cited in memory does not exist: $p"
+done < <(grep -rhE "(~|$HOME)/[a-zA-Z0-9._/-]+" "$MEMDIR"/*.md "$SHARED_MEM"/*.md 2>/dev/null \
+  | sed 's/[.,;:)]*$//' | grep -vE '\*|\{|\(' | sort -u)
+
+# Old memories that claim live state
+for md in "$MEMDIR"; do
+  [[ -d "$md" ]] || continue
+  while read -r f; do
+    [[ -f "$f" ]] || continue
+    age=$(( ($(date +%s) - $(stat -c %Y "$f")) / 86400 ))
+    if ((age > 45)) && grep -qiE 'current state|pending|running|active' "$f"; then
+      warn "${age}d-old memory claims live state -- re-verify: $(basename "$f")"
+    fi
+  done < <(find "$md" -name "*.md" ! -name "MEMORY.md" 2>/dev/null)
+done
+
+# ---------------------------------------------------------------------------
+# -- B. Decisions-as-assertions (intents.txt) ------------------------------
+# ---------------------------------------------------------------------------
+if [[ -f "$EVALS/intents.txt" ]]; then
+  while IFS= read -r line; do
+    # Skip comments and empty lines
+    [[ "$line" =~ ^# ]] && continue
+    [[ -z "${line// /}" ]] && continue
+    # Parse "description :: command"
+    desc="${line%% :: *}"
+    cmd="${line#* :: }"
+    # Skip if no :: separator
+    [[ "$line" != *"::"* ]] && continue
+    # Trim whitespace
+    desc="$(echo "$desc" | xargs)"
+    cmd="$(echo "$cmd" | xargs)"
+    [[ -z "$desc" ]] && continue
+    [[ -z "$cmd" ]] && continue
+
+    if [[ "$desc" == @server* ]]; then
+      ((DO_SERVER)) || continue
+      desc="${desc#@server }"
+      if ssh -o ConnectTimeout=5 "$SERVER" "$cmd" </dev/null &>/dev/null; then
+        pass "intent(server): $desc"
+      else
+        fail "intent(server): $desc"
+      fi
+    else
+      if bash -c "$cmd" &>/dev/null; then
+        pass "intent: $desc"
+      else
+        fail "intent: $desc"
+      fi
+    fi
+  done < "$EVALS/intents.txt"
+else
+  warn "no intents.txt found at $EVALS/intents.txt"
+fi
+
+# ---------------------------------------------------------------------------
+# -- C. Scaffolding health ---------------------------------------------------
+# ---------------------------------------------------------------------------
+# Broken skill symlinks - collect total count first
+broken_total=0
+for d in "${SKILL_DIRS[@]}"; do
+  [[ -d "$d" ]] || continue
+  bcount=$(find "$d" -maxdepth 1 -xtype l 2>/dev/null | wc -l)
+  ((broken_total += bcount)) || true
+done
+if ((broken_total > 0)); then
+  # Report details
+  for d in "${SKILL_DIRS[@]}"; do
+    [[ -d "$d" ]] || continue
+    broken=$(find "$d" -maxdepth 1 -xtype l 2>/dev/null)
+    if [[ -n "$broken" ]]; then
+      fail "broken symlinks in $d: $(echo "$broken" | xargs -n1 basename 2>/dev/null | tr '\n' ' ')"
+    fi
+  done
+else
+  pass "no broken symlinks in skill dirs"
+fi
+
+# Drift between skills source-of-truth and symlinks
+src_base=()
+while IFS= read -r -d '' f; do
+  src_base+=("$(basename "$f")")
+done < <(find "$SKILLS_SRC/" -maxdepth 1 -mindepth 1 \( -type d -o -type l \) -print0 2>/dev/null)
+
+for d in "${SKILL_DIRS[@]}"; do
+  [[ -d "$d" ]] || continue
+  linked_base=()
+  while IFS= read -r -d '' f; do
+    linked_base+=("$(basename "$f")")
+  done < <(find "$d" -maxdepth 1 -mindepth 1 -type l -print0 2>/dev/null)
+
+  # Compare: check if every source item has a link and vice versa
+  if [[ ${#src_base[@]} -eq 0 ]]; then
+    # No source items - check if no links either (healthy) or warn about orphaned links
+    if [[ ${#linked_base[@]} -eq 0 ]]; then
+      pass "skills in sync in $d (nothing to sync)"
+    else
+      warn "skills drift in $d (orphaned symlinks)"
+    fi
+    continue
+  fi
+
+  sync=1
+  for sf in "${src_base[@]}"; do
+    found=0
+    for lf in "${linked_base[@]}"; do
+      [[ "$sf" == "$lf" ]] && found=1 && break
+    done
+    ((found == 0)) && sync=0 && break
+  done
+  if (( sync == 1 )) && [[ ${#linked_base[@]} -gt 0 ]]; then
+    pass "skills in sync in $d"
+  else
+    warn "skills drift in $d (re-sync your symlinks)"
+  fi
+done
+
+# Scaffolding creep vs baseline (Bitter Lesson: alert when scaffolding GROWS)
+if [[ -n "${BASE_MANDATES:-}" ]]; then
+  m=$(count_mandates)
+  if ((m > BASE_MANDATES)); then
+    warn "mandate language in skills: $m (baseline $BASE_MANDATES) -- methodology creeping in"
+  else
+    pass "mandate count stable: $m (baseline $BASE_MANDATES)"
+  fi
+  l=$(count_instructions)
+  threshold=$((BASE_INSTRUCTION_LINES + BASE_INSTRUCTION_LINES / 5))
+  if ((l > threshold)); then
+    warn "instructions +20% vs baseline ($l vs $BASE_INSTRUCTION_LINES lines) -- instruction bloat"
+  else
+    pass "instruction lines stable: $l (baseline $BASE_INSTRUCTION_LINES, threshold $threshold)"
+  fi
+else
+  warn "no baseline -- run: ai-eval --baseline"
+fi
+
+# ---------------------------------------------------------------------------
+# -- D. User-correction rate in transcripts (directional, noisy) ------------
+# ---------------------------------------------------------------------------
+if ((DO_TRANSCRIPTS)); then
+  n=$(find "$TRANSCRIPTS" -name "*.jsonl" -mtime -14 2>/dev/null \
+      | xargs grep -hoE "$CORRECTION_RE" 2>/dev/null | wc -l)
+  echo "INFO: user corrections in transcripts (14d): $n -- compare the trend, not the absolute"
+  pass "transcript correction count: $n"
+fi
+
+# ---------------------------------------------------------------------------
+# -- Result ----------------------------------------------------------------
+# ---------------------------------------------------------------------------
+if ((OUTPUT_JSON)); then
+  output_json "$((FAILS > 0))"
+elif ((FAILS == 0 && WARNS == 0)); then
+  ((SUMMARY_MODE)) && echo "OK: harness healthy"
+elif ((FAILS == 0)); then
+  echo "-- $WARNS warning(s), 0 failures"
+else
+  echo "-- $FAILS failure(s), $WARNS warning(s)"
+fi
+exit $((FAILS > 0))
