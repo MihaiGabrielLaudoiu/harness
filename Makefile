@@ -13,13 +13,13 @@ install:
 
 test:
 	@echo "Running ai-eval test suite..."
-	@bash /tmp/harness-polish/tests/run.sh
+	@bash tests/run.sh
 	@echo ""
 	@echo "Test suite complete."
 
 lint:
-	@echo "Running shellcheck on bin/ai-eval..."
-	@shellcheck -e sc2034,sc2154 bin/ai-eval || true
+	@echo "Running shellcheck on shell scripts..."
+	@shellcheck -e sc2034,sc2154 bin/ai-eval hooks/post-boot-ai-eval.sh tests/run.sh || true
 	@echo "Shellcheck complete."
 
 demo: install
@@ -34,15 +34,15 @@ demo: install
 	@mkdir -p /tmp/demo_fixture/shared
 	@touch /tmp/demo_fixture/memory/project1/.tmp.orphan
 	@echo "--- Running ai-eval --verbose ---"
-	@AI_EVAL_EVALS=/tmp/demo_fixture AI_EVAL_MEMDIR=/tmp/demo_fixture/memory AI_EVAL_SHARED_MEM=/tmp/demo_fixture/shared AI_EVAL_SKILLS_SRC=/dev/null AI_EVAL_SKILL_DIRS=/dev/null AI_EVAL_INSTRUCTION_FILES=/dev/null /tmp/harness-polish/bin/ai-eval --verbose 2>&1
+	@AI_EVAL_EVALS=/tmp/demo_fixture AI_EVAL_MEMDIR=/tmp/demo_fixture/memory AI_EVAL_SHARED_MEM=/tmp/demo_fixture/shared AI_EVAL_SKILLS_SRC=/dev/null AI_EVAL_SKILL_DIRS=/dev/null AI_EVAL_INSTRUCTION_FILES=/dev/null ./bin/ai-eval --verbose 2>&1
 	@echo ""
 	@echo "--- Running ai-eval --json ---"
-	@AI_EVAL_EVALS=/tmp/demo_fixture AI_EVAL_MEMDIR=/tmp/demo_fixture/memory AI_EVAL_SHARED_MEM=/tmp/demo_fixture/shared AI_EVAL_SKILLS_SRC=/dev/null AI_EVAL_SKILL_DIRS=/dev/null AI_EVAL_INSTRUCTION_FILES=/dev/null /tmp/harness-polish/bin/ai-eval --json 2>&1
+	@AI_EVAL_EVALS=/tmp/demo_fixture AI_EVAL_MEMDIR=/tmp/demo_fixture/memory AI_EVAL_SHARED_MEM=/tmp/demo_fixture/shared AI_EVAL_SKILLS_SRC=/dev/null AI_EVAL_SKILL_DIRS=/dev/null AI_EVAL_INSTRUCTION_FILES=/dev/null ./bin/ai-eval --json 2>&1
 	@echo ""
 	@rm -rf /tmp/demo_fixture
 
 clean:
-	@rm -rf /tmp/harness-polish/test_dir /tmp/demo_fixture /tmp/ai-eval-test.json
+	@rm -rf /tmp/demo_fixture /tmp/ai-eval-test.json
 	@echo "Cleanup complete."
 
 help:
@@ -50,7 +50,7 @@ help:
 	@echo "  all         - Show this help (default)"
 	@echo "  install     - Install/prepare the harness"
 	@echo "  test        - Run the test suite"
-	@echo "  lint        - Run shellcheck on bin/ai-eval"
+	@echo "  lint        - Run shellcheck on shell scripts"
 	@echo "  demo        - Show a demonstration of ai-eval"
 	@echo "  clean       - Clean up temporary files"
 	@echo "  help        - Show this help message"
