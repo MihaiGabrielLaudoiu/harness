@@ -100,6 +100,8 @@ make lint
 make demo
 ```
 
+![ai-eval demo](docs/demo.png)
+
 ## Arquitectura
 
 ```mermaid

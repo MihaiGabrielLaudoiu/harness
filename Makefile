@@ -19,7 +19,7 @@ test:
 
 lint:
 	@echo "Running shellcheck on shell scripts..."
-	@shellcheck -e sc2034,sc2154 bin/ai-eval hooks/post-boot-ai-eval.sh tests/run.sh || true
+	@shellcheck -e SC2034,SC2154 bin/ai-eval hooks/post-boot-ai-eval.sh tests/run.sh
 	@echo "Shellcheck complete."
 
 demo: install

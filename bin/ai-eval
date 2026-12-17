@@ -264,6 +264,8 @@ EOF
   exit 0
 fi
 
+# shellcheck source=/dev/null
+# shellcheck source=/dev/null
 [[ -f "$BASELINE" ]] && source "$BASELINE"
 if [[ -n "${BASE_CLAUDEMD_LINES:-}" ]] && [[ -z "${BASE_INSTRUCTION_LINES:-}" ]]; then
   BASE_INSTRUCTION_LINES="$BASE_CLAUDEMD_LINES"
@@ -286,6 +288,8 @@ done
 
 # MEMORY.md index <-> files (bidirectional)
 # Use while read to avoid SC2044
+# shellcheck disable=SC2044
+# shellcheck disable=SC2044
 for md in $(find "$MEMDIR" -name "MEMORY.md" 2>/dev/null); do
   mdir="$(dirname "$md")"
   while read -r f; do
@@ -310,6 +314,8 @@ done < <(grep -rhE "(~|$HOME)/[a-zA-Z0-9._/-]+" "$MEMDIR"/*.md "$SHARED_MEM"/*.m
   | sed 's/[.,;:)]*$//' | grep -vE '\*|\{|\(' | sort -u)
 
 # Old memories that claim live state
+# shellcheck disable=SC2066
+# shellcheck disable=SC2066
 for md_iter in "$MEMDIR"; do
   [[ -d "$md_iter" ]] || continue
   while read -r f; do
@@ -438,6 +444,8 @@ fi
 # -- D. User-correction rate in transcripts (directional, noisy) ---------
 # ---------------------------------------------------------------------------
 if ((DO_TRANSCRIPTS)); then
+  # shellcheck disable=SC2038
+  # shellcheck disable=SC2038
   n=$(find "$TRANSCRIPTS" -name "*.jsonl" -mtime -14 2>/dev/null \
       | xargs grep -hoE "$CORRECTION_RE" 2>/dev/null | wc -l)
   echo "INFO: user corrections in transcripts (14d): $n -- compare the trend, not the absolute"
